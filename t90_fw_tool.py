@@ -76,6 +76,7 @@ found (unknown firmware), the version falls back to the filename
 (e.g. t90_v1.1.4.atk).
 """
 
+import datetime
 import sys
 import re
 import struct
@@ -128,6 +129,24 @@ def parse_atk_header(data):
         )
 
     return header
+
+
+def build_firm_info_header(payload_size, date=None, dev_type=0x0208,
+                          hw_rev=10, app_ver=0x01, file_type=0xA0,
+                          data_len=32):
+    """
+    Build a 13-byte FirmInfo header for a firmware payload.
+
+    Almost every field is static for T90 application firmware; the
+    only build-relevant field is the date (bytes 10-12), which is
+    stamped with `date` (a datetime.date) or the current date.
+    """
+    if date is None:
+        date = datetime.date.today()
+    year, month, day = date.year - 2000, date.month, date.day
+    return struct.pack("<HBBBBI", dev_type, hw_rev, app_ver, file_type,
+                       data_len, payload_size) + struct.pack(
+                           "<BBB", year, month, day)
 
 
 def cmd_info(args):
@@ -851,9 +870,15 @@ def cmd_patch(args):
     # Re-encrypt the payload
     encrypted_payload = xor_decrypt(bytes(new_payload))
 
-    # Build the output file
-    output = bytearray(data[:13])  # Keep original header
+    # Build the output file: original header, but the date field is
+    # re-stamped with the patching date (the header is otherwise static).
+    output = bytearray(data[:13])
+    today = datetime.date.today()
+    struct.pack_into("<BBB", output, 10, today.year - 2000, today.month,
+                     today.day)
     output.extend(encrypted_payload)
+    print(f"FirmInfo date re-stamped to {today.isoformat()} "
+          f"(was {header['date']})")
 
     if not effective:
         if na:

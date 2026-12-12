@@ -1,6 +1,7 @@
 """End-to-end tests for the CLI: info / extract / patch."""
 
 import argparse
+import datetime
 import os
 import struct
 
@@ -204,9 +205,12 @@ def test_patch_all(atk_file, tmp_path, cli):
     original = read(path)
     patched = read(out_path)
 
-    # Header untouched, size unchanged.
-    assert patched[:13] == original[:13]
+    # Header kept except the date field (bytes 10-12) is re-stamped with
+    # the patching date; size unchanged.
+    assert patched[:10] == original[:10]
     assert len(patched) == len(original)
+    assert struct.unpack_from("<BBB", patched, 10) != struct.unpack_from(
+        "<BBB", original, 10)
 
     # Exactly the intended bytes differ.
     orig_p = payload_of(original)
@@ -248,8 +252,10 @@ def test_patch_keeps_file_size_and_header(atk_file, tmp_path, cli):
     path = atk_file()
     code, out, _ = cli("patch", path)
     out_path = tmp_path / "t90_v1.1.6_nolie_nologo_fastlcd_earlykey_fastpd.atk"
-    assert read(out_path)[:13] == read(path)[:13]
-    assert len(read(out_path)) == len(read(path))
+    out = read(out_path)
+    src = read(path)
+    assert out[:10] == src[:10]  # all header fields but the date kept
+    assert len(out) == len(src)
 
 
 # --- patch: --only / --skip ------------------------------------------------
@@ -350,7 +356,9 @@ def test_patch_fastsettle_idempotent(atk_file, tmp_path, cli):
     code, out, err = cli("patch", "--only", "fastsettle", path)
     assert code == 0, err
     assert "already at 340/440 ms (17/22 passes" in out
-    assert read(tmp_path / "t90_v1.1.6_fastsettle.atk") == before
+    # Payload unchanged; the date stamp may have advanced if the run
+    # crossed a date boundary.
+    assert read(tmp_path / "t90_v1.1.6_fastsettle.atk")[13:] == before[13:]
 
 
 def test_patch_fastsettle_ambiguous_refused(atk_file, cli):
@@ -458,14 +466,14 @@ def test_patch_fastsettle_retune_in_place(atk_file, tmp_path, cli):
     assert "cmp r0, #19 -> cmp r0, #5" in out
     new_p = payload_of(read(tmp_path / "t90_v1.1.6_fastsettle.atk"))
     assert tool.read_pd_settle(new_p)[1] == (4, 5)
-    # Same values re-run byte-identical.
+    # Same values re-run: payload untouched, date re-stamped.
     before = read(tmp_path / "t90_v1.1.6_fastsettle.atk")
     code, out, err = cli("patch", "--only", "fastsettle",
                          "--fastsettle", "100,120",
                          str(tmp_path / "t90_v1.1.6_fastsettle.atk"))
     assert code == 0, err
     assert "already at 100/120 ms (5/6 passes" in out
-    assert read(tmp_path / "t90_v1.1.6_fastsettle.atk") == before
+    assert read(tmp_path / "t90_v1.1.6_fastsettle.atk")[13:] == before[13:]
 
 
 def test_patch_fastlcd_custom_values_warn_only(atk_file, tmp_path, cli):
@@ -623,7 +631,9 @@ def test_patch_earlykey_idempotent(atk_file, tmp_path, cli):
     assert code == 0, err
     assert "already applied" in out
     out_path = tmp_path / "t90_v1.1.6_earlykey.atk"
-    assert read(out_path) == before  # byte-identical re-run
+    # Payload untouched; the date stamp may have advanced if the run
+    # crossed a date boundary.
+    assert read(out_path)[13:] == before[13:]
 
 
 def test_patch_earlykey_on_fastlcd_patched_input(atk_file, tmp_path, cli):

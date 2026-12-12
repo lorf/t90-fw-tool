@@ -14,10 +14,11 @@ This writes `t90_v<version>_nolie_nologo_fastlcd_earlykey_fastpd.atk` — the pa
 
 ## Overview
 
-This tool supports three operations on `.atk` firmware files:
-- **info**: Display firmware header, vector table, extracted firmware version, and patch status
+This tool supports four operations on `.atk` firmware files:
+- **info**: Display firmware header, vector table, extracted firmware version, and patch status; for a patched firmware also print the `patch` command that reproduces its state on a fresh copy
 - **extract**: Strip the header and decrypt the firmware payload to a raw `.bin` file
-- **patch**: Apply the "nolie" temperature display patch, the "nologo" boot logo skip, the "fastlcd" LCD-timing trim, the "earlykey" boot key-capture, and the "fastpd" PD-settle pre-wait trim ("fastsettle" PD-settle trim is opt-in only); every run also stamps the patch designation onto the "Ver Info" screen
+- **pack**: Re-wrap a raw `.bin` payload back into a flashable `.atk` (the inverse of `extract`), rebuilding the FirmInfo header with the current date
+- **patch**: Apply the "nolie" temperature display patch, the "nologo" boot logo skip, the "fastlcd" LCD-timing trim, the "earlykey" boot key-capture, and the "fastpd" PD-settle pre-wait trim ("fastsettle" PD-settle trim is opt-in only); every run also stamps the patch designation onto the "Ver Info" screen and re-stamps the FirmInfo header date
 
 > **Note:** The `app_ver` field in the firmware header is always `1.0.01` regardless of the actual version. The real firmware version is extracted from a Thumb self-check pattern in the decrypted payload, and falls back to the filename if the pattern is not found.
 
@@ -239,6 +240,25 @@ Size: 104461 bytes (header: 13 + payload: 104448)
   earlykey: not patched (key-scan at payload offset 0x0C3D8, ARM 0x080113D8)
 ```
 
+For a **patched** firmware, `info` additionally prints a reproduction command —
+the `patch` invocation that carries this image's patch settings onto a fresh
+copy of the firmware, the same or a different version:
+
+```
+=== Reproduction Command ===
+  Run this on a stock copy of the firmware (any version
+  with these patches) to reproduce this image's settings:
+
+    t90_fw_tool.py patch --only nolie,nologo,fastlcd,earlykey,fastpd
+```
+
+The command names every patch present in the image (via `--only`) and adds a
+`--fastlcd` / `--fastsettle` tune only when it differs from the default. It is
+safe to run cross-version: patches that do not exist on the target firmware
+(e.g. `fastpd` on v1.1.4/v1.1.5, which have no PD pre-wait counter) are
+selected but skip gracefully. The section is omitted when the firmware is
+stock.
+
 ### Extract
 
 ```bash
@@ -322,6 +342,28 @@ python3 t90_fw_tool.py patch --skip fastlcd t90.atk                  # -> t90_v1
 `--fastsettle MS,MS` and `--fastlcd MS,MS` tune the two trims (see above)
 and imply their patch even when `--only` names other patches; combining
 either with `--skip` of the same patch is an error.
+
+### Pack
+
+```bash
+python3 t90_fw_tool.py pack t90_v1.1.4.bin t90_packed.atk
+```
+
+Output:
+```
+Packed firmware to: t90_packed.atk
+  Payload size: 104448 bytes
+  Header date:  2026-12-12
+  Image base: 0x08005000 (ARM Cortex-M4)
+  Firmware version: 1.1.4
+```
+
+`pack` is the inverse of `extract`: it re-encrypts a raw `.bin` payload
+(XOR 0xFF) and rebuilds the 13-byte FirmInfo header. Every header field is
+static for T90 application firmware, so it is built from defaults
+(`dev_type 0x0208, hw_rev 10, app_ver 1, file_type 0xA0, data_len 32,
+bin_size = payload length`); only the `date` field is set to the current
+date.
 
 ### The "Ver Info" Designation
 

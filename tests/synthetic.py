@@ -317,7 +317,8 @@ def lcd_init_bytes(wait_a=100, wait_b=100, wait_c=200):
 
 def build_payload(version_int=116, nolie="stock", nologo="stock",
                   fastlcd="stock", earlykey="clean", fastpd="stock",
-                  fastsettle="stock", verinfo="auto", decoys=True):
+                  fastsettle="stock", settle=None, verinfo="auto",
+                  decoys=True):
     """Build a decrypted firmware payload.
 
     nolie/nologo/fastlcd: 'stock' or 'patched'.  fastlcd additionally
@@ -328,7 +329,9 @@ def build_payload(version_int=116, nolie="stock", nologo="stock",
     passes), or 'absent' (task anchor only, emulating v1.1.4/v1.1.5
     which settle the PD link without a pre-wait counter).
     fastsettle: 'stock' (settle thresholds at 31/41 passes) or 'patched'
-    (17/22 passes).
+    (17/22 passes).  settle: an optional (imm_a, imm_b) pair that
+    overrides the thresholds built for the fastsettle state, used to
+    emulate a custom --fastsettle tune.
     version_int: self-check immediate (114/115/116), or None to omit
     the pattern entirely.
     verinfo: 'auto' (stock string on stock builds, stamped on patched
@@ -401,18 +404,18 @@ def build_payload(version_int=116, nolie="stock", nologo="stock",
 
     # PD settle thresholds (same shape on all versions).
     if fastsettle == "stock":
-        p[SETTLE_A_OFFSET:SETTLE_A_OFFSET + SETTLE_BLOCK_LEN] = \
-            settle_bytes(tool.PD_SETTLE_ORIG[0])
-        p[SETTLE_B_OFFSET:SETTLE_B_OFFSET + SETTLE_BLOCK_LEN] = \
-            settle_bytes(tool.PD_SETTLE_ORIG[1])
+        imm_a, imm_b = tool.PD_SETTLE_ORIG
     elif fastsettle == "patched":
-        p[SETTLE_A_OFFSET:SETTLE_A_OFFSET + SETTLE_BLOCK_LEN] = \
-            settle_bytes(tool.PD_SETTLE_NEW[0])
-        p[SETTLE_B_OFFSET:SETTLE_B_OFFSET + SETTLE_BLOCK_LEN] = \
-            settle_bytes(tool.PD_SETTLE_NEW[1])
+        imm_a, imm_b = tool.PD_SETTLE_NEW
     else:
         raise ValueError(f"fastsettle must be 'stock' or 'patched', "
                          f"got {fastsettle!r}")
+    if settle is not None:
+        imm_a, imm_b = settle
+    p[SETTLE_A_OFFSET:SETTLE_A_OFFSET + SETTLE_BLOCK_LEN] = \
+        settle_bytes(imm_a)
+    p[SETTLE_B_OFFSET:SETTLE_B_OFFSET + SETTLE_BLOCK_LEN] = \
+        settle_bytes(imm_b)
 
     # Version self-check inside the scanned code region
     if version_int is not None:

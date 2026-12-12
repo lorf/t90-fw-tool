@@ -152,6 +152,84 @@ def build_firm_info_header(payload_size, date=None, dev_type=0x0208,
                            "<BBB", year, month, day)
 
 
+def reproduce_patch_command(payload):
+    """
+    Build the t90_fw_tool.py command that reproduces the patch state of
+    `payload` on a fresh copy of the firmware - the same or a different
+    version.
+
+    The command names every patch present in `payload` (so it is
+    self-documenting and carries the settings forward to an older/newer
+    firmware), plus a `--fastlcd` / `--fastsettle` tune only when it
+    differs from the default. Patches that do not exist on the target
+    version (e.g. fastpd on v1.1.4/v1.1.5, which have no pre-wait
+    counter) are selected but skip gracefully, so the command is safe to
+    run cross-version.
+
+    Returns None when the payload is stock (nothing present to
+    reproduce).
+    """
+    flags = []
+    fastlcd_ms = None
+    fastsettle_ms = None
+
+    nolie = find_function_location(payload, instruction=THUMB_NOP) is not None
+    nologo = find_logo_anim_patch(payload) is not None
+    lcd_sites = read_lcd_waits(payload)
+    lcd = [v for _, v in lcd_sites] if lcd_sites is not None else None
+    pd_state, _ = find_pd_prewait(payload)
+    st_state, _ = find_pd_settle(payload)
+    st_sites = read_pd_settle(payload)
+    st = st_sites[1] if (st_state in ("patched", "custom") and st_sites is not None) else None
+    ek = find_earlykey(payload)[0]
+
+    def tune_ms(imm):
+        """Settle immediates as an ms pair, or None when at the default.
+
+        A --fastsettle run at the default (340/440 ms) needs no flag;
+        only a tune that differs from the default is emitted.
+        """
+        m = [(i + 1) * 20 for i in imm]
+        return m if imm != PD_SETTLE_NEW else None
+
+    # Name every patch that is present in the payload, so the command is
+    # self-documenting and carries the settings to any firmware version.
+    # Patches not present on the target version are selected but skip
+    # gracefully (e.g. fastpd on v1.1.4/v1.1.5).
+    if nolie:
+        flags.append("nolie")
+    if nologo:
+        flags.append("nologo")
+    if lcd is not None and lcd != list(LCD_WAIT_ORIG):
+        flags.append("fastlcd")
+        # Only emit a tune when it differs from the default patch value
+        # (70,70,120); a default-patch run needs no --fastlcd.
+        if (lcd[0], lcd[0], lcd[2]) != LCD_WAIT_PATCH:
+            fastlcd_ms = (lcd[0], lcd[2])
+    if ek == "patched":
+        flags.append("earlykey")
+    if pd_state == "patched":
+        flags.append("fastpd")
+    if st is not None:
+        flags.append("fastsettle")
+        fastsettle_ms = tune_ms(st)
+
+    if not flags and fastlcd_ms is None and fastsettle_ms is None:
+        # Nothing present to request; stock firmware has no reproducible
+        # state, so no section is shown.
+        return None
+
+    cmd = "python3 t90_fw_tool.py patch"
+    if flags:
+        cmd += f" --only {','.join(flags)}"
+    if fastlcd_ms is not None:
+        cmd += f" --fastlcd {fastlcd_ms[0]},{fastlcd_ms[1]}"
+    if fastsettle_ms is not None:
+        cmd += f" --fastsettle {fastsettle_ms[0]},{fastsettle_ms[1]}"
+    cmd += f" t90.atk"
+    return cmd
+
+
 def cmd_info(args):
     """Print firmware file information."""
     with open(args.file, "rb") as f:
@@ -334,6 +412,19 @@ def cmd_info(args):
     else:
         print(f"  earlykey: unknown (delay caller pattern not found - "
               f"unsupported firmware version?)")
+
+    # Reproduction command: the t90_fw_tool.py invocation that recreates
+    # this image's patch state. Run it on a stock copy of the same or a
+    # different firmware version to carry the settings forward. Shown
+    # only when the firmware is patched.
+    repro = reproduce_patch_command(payload)
+    if repro:
+        print()
+        print("=== Patch Reproduction Command ===")
+        print("  Run this on a stock copy of the firmware (any version)")
+        print("  to reproduce this image's settings:")
+        print()
+        print(f"    {repro}")
 
     return 0
 
@@ -679,7 +770,8 @@ def cmd_patch(args):
     # Decrypt the payload
     payload = xor_decrypt(bytes(data[13:]))
 
-    # Determine firmware version (used when naming the output file)
+    # Determine the firmware version from the code (with a filename
+    # fallback); used when naming the output file.
     version = determine_firmware_version(payload, args.file)
 
     # Patches already present in the input stay in the output, so the
@@ -1925,7 +2017,6 @@ tunable parameters (imply the patch; conflict with --skip of the same):
   --fastlcd MS,MS     LCD waits in ms: post-reset (x2) and SLPOUT
            (default 70,120); values below the MIPI DCS 120 ms minimum
            warn but are applied
-
 every patch run also stamps the Ver Info screen (menu 16):
   N/L/F/E/P/S = patch present, '-' = absent (e.g. 'T90A1.1.4NLFEPS',
   default run stamps 'NLFEP-')""",
@@ -1957,7 +2048,6 @@ every patch run also stamps the Ver Info screen (menu 16):
         help="LCD post-reset and SLPOUT waits in ms (default 70,120); "
              "below-spec values warn but are applied; implies fastlcd",
     )
-
     args = parser.parse_args()
 
     if args.command == "info":

@@ -897,3 +897,162 @@ def test_main_no_command_prints_help(capsys):
     finally:
         sys.argv = old
     assert "usage:" in capsys.readouterr().out
+
+# --- reproduction command --------------------------------------------------
+
+
+def test_repro_stock_is_none():
+    # Stock firmware: nothing to reproduce (a fresh run selects the
+    # default set on its own, so no explicit command is needed).
+    payload = synthetic.build_payload()
+    assert tool.reproduce_patch_command(payload) is None
+
+
+def test_repro_default_patches():
+    # A default patch run names every present patch explicitly so the
+    # command is self-documenting and carries the settings to any version.
+    payload = synthetic.build_payload(
+        nolie="patched", nologo="patched", fastlcd="patched",
+        earlykey="patched", fastpd="patched",
+    )
+    cmd = tool.reproduce_patch_command(payload)
+    assert cmd == ("t90_fw_tool.py patch"
+                   " --only nolie,nologo,fastlcd,earlykey,fastpd")
+
+
+def test_repro_fastlcd_custom_tune():
+    payload = bytearray(synthetic.build_payload())
+    for off, imm in zip(
+        (synthetic.WAIT_A_OFFSET, synthetic.WAIT_B_OFFSET), (50, 50)):
+        struct.pack_into("<H", payload, off, 0x2000 | 50)
+    struct.pack_into("<H", payload, synthetic.WAIT_C_OFFSET, 0x2000 | 100)
+    # fastlcd is named plus its non-default tune.
+    cmd = tool.reproduce_patch_command(bytes(payload))
+    assert cmd == "t90_fw_tool.py patch --only fastlcd --fastlcd 50,100"
+
+
+def test_repro_fastlcd_default_tune_omitted():
+    # A default fastlcd patch (70,70,120) is named but needs no tune.
+    payload = synthetic.build_payload(fastlcd="patched")
+    cmd = tool.reproduce_patch_command(payload)
+    assert cmd == "t90_fw_tool.py patch --only fastlcd"
+
+
+def test_repro_fastsettle_default_tune_omitted():
+    # fastsettle is opt-in (must be named), but its default 340/440 ms
+    # tune needs no --fastsettle flag.
+    payload = synthetic.build_payload(fastsettle="patched")
+    cmd = tool.reproduce_patch_command(payload)
+    assert cmd == "t90_fw_tool.py patch --only fastsettle"
+
+
+def test_repro_fastsettle_custom_tune():
+    # A custom --fastsettle tune (200/400 ms = 9/19 passes).
+    payload = synthetic.build_payload(fastsettle="patched", settle=(9, 19))
+    cmd = tool.reproduce_patch_command(payload)
+    assert cmd == "t90_fw_tool.py patch --only fastsettle --fastsettle 200,400"
+
+
+def test_repro_cross_version_skips_missing_patches():
+    # v1.1.4 firmware has no PD pre-wait counter, so a v1.1.4 image's
+    # repro command names fastpd (present on v1.1.6) but the run on
+    # v1.1.4 skips it gracefully.
+    v114 = synthetic.build_payload(nolie="patched", earlykey="patched",
+                                   fastpd="absent", version_int=114,
+                                   verinfo=None)
+    cmd = tool.reproduce_patch_command(v114)
+    # fastpd is NOT in this v1.1.4 image, so it is not named.
+    assert cmd == "t90_fw_tool.py patch --only nolie,earlykey"
+
+
+def test_info_shows_reproduction_when_patched(atk_file, cli):
+    path = atk_file(payload=synthetic.build_payload(
+        nolie="patched", nologo="patched", fastlcd="patched",
+        earlykey="patched", fastpd="patched",
+    ))
+    code, out, _ = cli("info", path)
+    assert code == 0
+    assert "=== Reproduction Command ===" in out
+    assert ("t90_fw_tool.py patch"
+            " --only nolie,nologo,fastlcd,earlykey,fastpd") in out
+
+
+def test_info_omits_reproduction_when_stock(atk_file, cli):
+    path = atk_file()
+    code, out, _ = cli("info", path)
+    assert code == 0
+    assert "Reproduction Command" not in out
+
+
+def test_repro_command_reproduces_state(atk_file, tmp_path, monkeypatch):
+    # Build a fully-patched + custom-tune firmware, get its repro command,
+    # then run that command on a stock copy and verify the state matches.
+    import glob
+    import sys
+    patched = synthetic.build_payload(
+        nolie="patched", nologo="patched", fastlcd="patched",
+        earlykey="patched", fastpd="patched", fastsettle="patched",
+        settle=(9, 19),
+    )
+    cmd = tool.reproduce_patch_command(patched)
+    assert cmd is not None
+
+    stock = atk_file()
+    # t90_fw_tool.py patch --only ... --fastsettle ... <stock>
+    args = cmd.split()
+    run_args = ["patch"] + args[2:] + [stock]
+    old = sys.argv
+    try:
+        sys.argv = ["t90_fw_tool.py"] + run_args
+        code = tool.main()
+    finally:
+        sys.argv = old
+    assert code == 0
+
+    out_file = [f for f in glob.glob(str(tmp_path / "*.atk"))
+                if os.path.basename(f) != os.path.basename(stock)][0]
+    new_p = tool.xor_decrypt(read(out_file)[13:])
+    assert tool.find_function_location(new_p, instruction=tool.THUMB_NOP) is not None
+    assert tool.find_logo_anim_patch(new_p) is not None
+    assert [v for _, v in tool.read_lcd_waits(new_p)] == list(tool.LCD_WAIT_PATCH)
+    assert tool.find_earlykey(new_p)[0] == "patched"
+    assert tool.find_pd_prewait(new_p)[0] == "patched"
+    assert tool.read_pd_settle(new_p)[1] == (9, 19)
+    assert tool.ver_info_letters(new_p) == "NLFEPS"
+
+
+def test_repro_cross_version_run(atk_file, tmp_path, monkeypatch):
+    # Carry a v1.1.6 patch set onto a v1.1.4 firmware: the command from
+    # the v1.1.6 image names fastpd, but v1.1.4 has no pre-wait
+    # counter, so the run skips it gracefully and the other patches
+    # still apply.
+    import glob
+    import sys
+    v116 = synthetic.build_payload(
+        nolie="patched", nologo="patched", fastlcd="patched",
+        earlykey="patched", fastpd="patched",
+    )
+    cmd = tool.reproduce_patch_command(v116)
+    assert "fastpd" in cmd  # named because present on v1.1.6
+
+    # v1.1.4 stock target (no pre-wait counter).
+    target = atk_file(payload=synthetic.build_payload(
+        fastpd="absent", version_int=114), name="t90_v1.1.4.atk")
+    args = ["patch"] + cmd.split()[2:] + [target]
+    old = sys.argv
+    try:
+        sys.argv = ["t90_fw_tool.py"] + args
+        code = tool.main()
+    finally:
+        sys.argv = old
+    assert code == 0, "cross-version run should skip the missing fastpd"
+
+    out_file = [f for f in glob.glob(str(tmp_path / "*.atk"))
+                if os.path.basename(f) != "t90_v1.1.4.atk"][0]
+    new_p = tool.xor_decrypt(read(out_file)[13:])
+    # fastpd not applicable on v1.1.4: no counter, so still "absent".
+    assert tool.find_pd_prewait(new_p)[0] == "absent"
+    # The patches that do exist on v1.1.4 all applied.
+    assert tool.find_function_location(new_p, instruction=tool.THUMB_NOP) is not None
+    assert tool.find_logo_anim_patch(new_p) is not None
+    assert tool.find_earlykey(new_p)[0] == "patched"

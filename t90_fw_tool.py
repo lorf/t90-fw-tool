@@ -5,6 +5,9 @@ t90_fw_tool.py - Alientek T90 firmware analysis and patching tool
 Usage:
     t90_fw_tool.py info <file.atk>          # Print firmware header information
     t90_fw_tool.py extract <file.atk> [out.bin]  # Strip header, decrypt to .bin
+    t90_fw_tool.py pack <file.bin> [out.atk]     # Re-wrap a raw .bin payload
+                                                 # in a FirmInfo header
+                                                 # (inverse of extract)
     t90_fw_tool.py patch [--only ... | --skip ...] <file.atk> [out.atk]
                                     # Apply patches (default: all)
 
@@ -368,6 +371,45 @@ def cmd_extract(args):
 
     print(f"Extracted firmware to: {output_file}")
     print(f"  Payload size: {len(payload)} bytes")
+    print(f"  Image base: 0x08005000 (ARM Cortex-M4)")
+    if version:
+        print(f"  Firmware version: {version}")
+
+    return 0
+
+
+def cmd_pack(args):
+    """Re-wrap a raw decrypted .bin payload in a FirmInfo header.
+
+    Inverse of `extract`: every FirmInfo field is static for T90
+    application firmware, so the header is rebuilt with the tool's
+    defaults; only `date` is set to the current date. The payload is
+    re-encrypted (XOR 0xFF) and written as an .atk file.
+    """
+    with open(args.file, "rb") as f:
+        payload = f.read()
+
+    # Determine firmware version (used when naming the output file)
+    version = determine_firmware_version(payload, args.file)
+
+    if args.output:
+        output_file = args.output
+    else:
+        if args.file.endswith(".bin"):
+            output_file = args.file[:-4] + ".atk"
+        else:
+            output_file = args.file + ".atk"
+        output_file = make_versioned_filename(output_file, version)
+
+    header = build_firm_info_header(len(payload))
+    with open(output_file, "wb") as f:
+        f.write(header)
+        f.write(xor_decrypt(payload))
+
+    info = parse_atk_header(header)
+    print(f"Packed firmware to: {output_file}")
+    print(f"  Payload size: {len(payload)} bytes")
+    print(f"  Header date:  {info['date']}")
     print(f"  Image base: 0x08005000 (ARM Cortex-M4)")
     if version:
         print(f"  Firmware version: {version}")
@@ -1832,6 +1874,8 @@ def main():
 Commands:
     info    Print firmware header and vector table information
     extract Strip header and decrypt firmware payload to .bin file
+    pack    Re-wrap a raw .bin payload in a FirmInfo header (current
+            date in the date field; inverse of extract)
     patch   Apply patches (default: all; --only to select)
 
 The firmware uses simple XOR 0xFF obfuscation on the payload bytes.
@@ -1851,6 +1895,14 @@ Image base: 0x08005000 (Cortex-M4F)
     )
     parser_extract.add_argument("file", help="Input .atk firmware file")
     parser_extract.add_argument("output", nargs="?", help="Output .bin file (optional)")
+
+    # Pack command
+    parser_pack = subparsers.add_parser(
+        "pack", help="Re-wrap a raw .bin payload in a FirmInfo header "
+                     "(inverse of extract)"
+    )
+    parser_pack.add_argument("file", help="Input raw .bin firmware payload")
+    parser_pack.add_argument("output", nargs="?", help="Output .atk file (optional)")
 
     # Patch command
     parser_patch = subparsers.add_parser(
@@ -1912,6 +1964,8 @@ every patch run also stamps the Ver Info screen (menu 16):
         return cmd_info(args)
     elif args.command == "extract":
         return cmd_extract(args)
+    elif args.command == "pack":
+        return cmd_pack(args)
     elif args.command == "patch":
         return cmd_patch(args)
     else:

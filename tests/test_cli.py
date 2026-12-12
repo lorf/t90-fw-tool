@@ -192,6 +192,65 @@ def test_extract_bad_header(atk_file, tmp_path, cli):
     assert "Invalid dev_type" in err
 
 
+# --- pack (inverse of extract) ---------------------------------------------
+
+
+def test_pack_explicit_output(atk_file, tmp_path, cli):
+    path = atk_file()
+    out_file = str(tmp_path / "out.atk")
+    code, out, err = cli("pack", _extract_to(tmp_path, path), out_file)
+    assert code == 0, err
+    assert os.path.exists(out_file)
+    # Payload round-trips through extract -> pack (re-encrypted as XOR).
+    assert read(out_file)[13:] == tool.xor_decrypt(payload_of(read(path)))
+    assert "Packed firmware to" in out
+
+
+def test_pack_default_output_is_versioned(atk_file, tmp_path, cli):
+    path = atk_file(name="t90.atk")
+    bin_path = _extract_to(tmp_path, path)
+    code, out, _ = cli("pack", bin_path)
+    assert code == 0
+    expected = tmp_path / "out_v1.1.6.atk"
+    assert expected.exists()
+    assert "Firmware version: 1.1.6" in out
+
+
+def test_pack_date_field_is_today(atk_file, tmp_path, cli):
+    path = atk_file(date=(26, 3, 4))  # header date older than "today"
+    out_file = str(tmp_path / "out.atk")
+    code, out, err = cli("pack", _extract_to(tmp_path, path), out_file)
+    assert code == 0, err
+    assert tool.parse_atk_header(read(out_file))["date"] == \
+        datetime.date.today().isoformat()
+
+
+def test_pack_roundtrip_matches_atk(atk_file, tmp_path, cli):
+    path = atk_file()
+    original = read(path)
+    repacked = str(tmp_path / "rep.atk")
+    code, _, err = cli("pack", _extract_to(tmp_path, path), repacked)
+    assert code == 0, err
+    new = read(repacked)
+    # Payload identical; header identical except the date re-stamp.
+    assert new[13:] == original[13:]
+    assert new[:10] == original[:10]
+    assert new[:13] == tool.build_firm_info_header(synthetic.PAYLOAD_SIZE)
+
+
+def _extract_to(tmp_path, atk_path):
+    """Run `extract` on atk_path; return the produced .bin path."""
+    import sys
+    old = sys.argv
+    try:
+        sys.argv = ["t90_fw_tool.py", "extract", str(atk_path),
+                    str(tmp_path / "out.bin")]
+        assert tool.main() == 0
+    finally:
+        sys.argv = old
+    return str(tmp_path / "out.bin")
+
+
 # --- patch: all patches ----------------------------------------------------
 
 

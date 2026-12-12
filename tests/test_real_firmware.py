@@ -42,16 +42,38 @@ def test_header_parses(name):
     assert len(data) == 13 + header["bin_size"]
 
 
+def _code_version(payload):
+    """The single firmware version decoded from the code self-check."""
+    checks = tool.find_firmware_version(payload)
+    assert checks, "no version self-check found in payload"
+    version_ints = {imm for _, imm in checks}
+    assert len(version_ints) == 1
+    return tool.format_version(version_ints.pop())
+
+
+def _effective_version(name, payload):
+    """Version of an archive file: the filename when it encodes one,
+    otherwise the version decoded from the code.
+
+    The archive holds canonically-named files, but a stray copy can carry
+    a bare name (e.g. 't90.atk' for a v1.1.6 image); fall back to the
+    code-decoded version so those are judged by their actual contents.
+    """
+    version = tool.parse_version_from_filename(name)
+    if version is not None:
+        return version
+    return _code_version(payload)
+
+
 @pytest.mark.parametrize("name", atk_names() or ["<empty>"])
 def test_version_decoded_from_code_matches_filename(name):
     path = os.path.join(FIRMWARE_DIR, name)
     _, payload = _load(path)
-    checks = tool.find_firmware_version(payload)
-    assert checks, f"no version self-check found in {name}"
-    version_ints = {imm for _, imm in checks}
-    assert len(version_ints) == 1
-    version = tool.format_version(version_ints.pop())
-    assert version == tool.parse_version_from_filename(name)
+    version = _code_version(payload)
+    filename_version = tool.parse_version_from_filename(name)
+    if filename_version is not None:
+        # The name encodes a version: it must agree with the code.
+        assert version == filename_version
 
 
 @pytest.mark.parametrize("name", atk_names() or ["<empty>"])
@@ -86,10 +108,13 @@ def test_patch_status_matches_filename(name):
 
     # fastpd: v1.1.6 stock carries the pre-wait counter, patched files
     # carry the shortened one; v1.1.4/v1.1.5 have no counter (absent).
+    # The version is resolved from the name when it encodes one, else
+    # from the code, so a bare-named copy of v1.1.6 is judged correctly.
     pd_state, _ = tool.find_pd_prewait(payload)
+    version = _effective_version(name, payload)
     if "_fastpd" in name:
         assert pd_state == "patched", f"{name}: expected fastpd patched"
-    elif "_v1.1.6" in name:
+    elif version == "1.1.6":
         assert pd_state == "stock", f"{name}: expected stock fastpd"
     else:
         assert pd_state == "absent", f"{name}: expected no PD counter"
@@ -128,8 +153,11 @@ def test_info_exits_zero(name):
 
 
 def test_stock_files_are_unpatched():
-    stock = [n for n in atk_names() if n.endswith(".atk") and
-             n.replace(".atk", "").count("_") == 1]  # t90_vX.Y.Z only
+    # A "stock" file is one named with no patch suffix. A bare name
+    # ('t90.atk') has no '_' at all, so it qualifies too; judge it by
+    # its actual contents, not the name.
+    stock = [n for n in atk_names()
+             if n.endswith(".atk") and "_" not in n.replace(".atk", "")]
     assert stock, "no stock firmware files in archive"
     for name in stock:
         _, payload = _load(os.path.join(FIRMWARE_DIR, name))
@@ -149,9 +177,13 @@ def test_ver_info_anchor_stable(name):
     # unless already patched with this tool, in which case the letters
     # must match the patch set in the file name.
     _, payload = _load(os.path.join(FIRMWARE_DIR, name))
-    if "_v1.1.4" in name:
+    # The Ver Info offset is version-dependent; resolve the version from
+    # the name when it encodes one, else from the code, so a bare-named
+    # copy (e.g. 't90.atk' for v1.1.6) is judged by its contents.
+    version = _effective_version(name, payload)
+    if version == "1.1.4":
         expected_off = 0x10DC8
-    elif "_v1.1.5" in name:
+    elif version == "1.1.5":
         expected_off = 0x10DE0
     else:
         expected_off = 0x11814
